@@ -2757,8 +2757,11 @@ fn opening_paths_without_receiving_does_not_restart_idle_timer() -> TestResult {
             opens.remove(0);
             opened += 1;
             let remote = SocketAddr::new(server_addr.ip(), server_addr.port() + opened);
-            let path_id =
-                pair.open_path(Client, FourTuple::from_remote(remote), PathStatus::Available)?;
+            let path_id = pair.open_path(
+                Client,
+                FourTuple::from_remote(remote),
+                PathStatus::Available,
+            )?;
             pair.drive_client();
             let sent = pair.path_stats(Client, path_id).map(|s| s.sent_packets);
             assert!(
@@ -2782,7 +2785,10 @@ fn opening_paths_without_receiving_does_not_restart_idle_timer() -> TestResult {
         assert!(steps < 10_000, "the client never closed");
     }
 
-    assert_eq!(opened, 2, "both paths were opened before the connection closed");
+    assert_eq!(
+        opened, 2,
+        "both paths were opened before the connection closed"
+    );
     let closed_after = pair.time - silent_since;
     assert!(
         pair.time <= deadline,
@@ -2826,7 +2832,10 @@ fn opening_a_path_after_a_receipt_restarts_idle_timer() -> TestResult {
         .conn(Client)
         .timer_pending(Timer::Conn(ConnTimer::Idle))
         .expect("idle timer armed");
-    assert!(after > before, "idle timer not restarted: {after:?} <= {before:?}");
+    assert!(
+        after > before,
+        "idle timer not restarted: {after:?} <= {before:?}"
+    );
     assert_eq!(after, pair.time + idle);
 
     pair.drive();
