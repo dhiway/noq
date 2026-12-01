@@ -8,11 +8,11 @@ use assert_matches::assert_matches;
 use testresult::TestResult;
 use tracing::info;
 
-use crate::connection::timer::{PathTimer, Timer};
+use crate::connection::timer::{ConnTimer, PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    ServerConfig, Side::*, TransportConfig, VarInt, cid_queue::CidQueue,
 };
 use crate::{
     ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
@@ -2706,5 +2706,134 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     assert_ne!(discarded_stats.cwnd, 0);
     assert_ne!(discarded_stats.current_mtu, 0);
 
+    Ok(())
+}
+
+/// Builds a multipath pair whose connection idle timeout is `idle` on both sides.
+fn multipath_pair_with_idle_timeout(idle: Duration) -> ConnPair {
+    let mut builder = ConnPair::builder().enable_multipath();
+    let idle_ms = VarInt::from_u64(idle.as_millis() as u64).unwrap();
+    builder.server_transport_cfg.max_idle_timeout = Some(idle_ms);
+    builder.client_transport_cfg.max_idle_timeout = Some(idle_ms);
+    let mut pair = builder.connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    while pair.poll(Server).is_some() {}
+    pair
+}
+
+/// A connection that receives nothing closes one idle period after the last restart RFC 9000
+/// section 10.1 allows, however many paths it opens in that time.
+///
+/// Section 10.1 restarts the idle timer when a packet is received, and on sending only for the
+/// first ack-eliciting packet since the last receipt. The multipath draft (section 5.9 of
+/// draft-ietf-quic-multipath-21) keeps that timeout connection-wide. The first packet on a new
+/// path is not a new receipt, so it must not restart the connection's idle timer.
+#[test]
+fn opening_paths_without_receiving_does_not_restart_idle_timer() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_millis(1000);
+    let mut pair = multipath_pair_with_idle_timeout(idle);
+    let server_addr = pair.routes.public_server_addr();
+
+    // The peer goes silent: from here on the client receives nothing.
+    pair.client.inbound.clear();
+    // The client's first ack-eliciting packet since its last receipt: the one restart allowed.
+    pair.ping(Client);
+    pair.drive_client();
+    let silent_since = pair.time;
+    let deadline = pair
+        .conn(Client)
+        .timer_pending(Timer::Conn(ConnTimer::Idle))
+        .expect("idle timer armed");
+    assert!(deadline <= silent_since + idle);
+
+    // Open a new path well before the deadline, twice, each to a fresh address.
+    let mut opens = vec![silent_since + idle * 2 / 5, silent_since + idle * 4 / 5];
+    let mut opened = 0u16;
+    let mut steps = 0;
+    while !pair.is_closed(Client) {
+        if opens.first().is_some_and(|at| *at <= pair.time) {
+            opens.remove(0);
+            opened += 1;
+            let remote = SocketAddr::new(server_addr.ip(), server_addr.port() + opened);
+            let path_id =
+                pair.open_path(Client, FourTuple::from_remote(remote), PathStatus::Available)?;
+            pair.drive_client();
+            let sent = pair.path_stats(Client, path_id).map(|s| s.sent_packets);
+            assert!(
+                sent.is_some_and(|n| n > 0),
+                "the new path sent nothing: {sent:?}"
+            );
+        }
+        pair.drive_client();
+        pair.drive_server();
+        pair.client.inbound.clear();
+        if pair.is_closed(Client) {
+            break;
+        }
+        let next = min_opt(
+            min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()),
+            opens.first().copied(),
+        )
+        .expect("the client has a timer armed");
+        pair.time = pair.time.max(next);
+        steps += 1;
+        assert!(steps < 10_000, "the client never closed");
+    }
+
+    assert_eq!(opened, 2, "both paths were opened before the connection closed");
+    let closed_after = pair.time - silent_since;
+    assert!(
+        pair.time <= deadline,
+        "closed {closed_after:?} after the client went silent, past the {idle:?} idle timeout"
+    );
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::ConnectionLost {
+            reason: crate::ConnectionError::TimedOut,
+        })
+    );
+    Ok(())
+}
+
+/// On a connection that is receiving, the first packet sent on a newly opened path is the first
+/// ack-eliciting packet since the last receipt, so it restarts the idle timer as before.
+#[test]
+fn opening_a_path_after_a_receipt_restarts_idle_timer() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_millis(1000);
+    let mut pair = multipath_pair_with_idle_timeout(idle);
+    let server_addr = pair.routes.public_server_addr();
+
+    // The client receives a packet and sends nothing ack-eliciting in reply.
+    pair.ping(Server);
+    pair.drive();
+    let before = pair
+        .conn(Client)
+        .timer_pending(Timer::Conn(ConnTimer::Idle))
+        .expect("idle timer armed");
+
+    // Halfway through the idle period the client opens a path.
+    pair.time += idle / 2;
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive_client();
+    let after = pair
+        .conn(Client)
+        .timer_pending(Timer::Conn(ConnTimer::Idle))
+        .expect("idle timer armed");
+    assert!(after > before, "idle timer not restarted: {after:?} <= {before:?}");
+    assert_eq!(after, pair.time + idle);
+
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == path_id
+    );
+    assert!(!pair.is_closed(Client));
     Ok(())
 }
