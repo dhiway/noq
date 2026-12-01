@@ -317,9 +317,13 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 conn.spaces[space_id]
                     .for_path(path_id)
                     .time_of_last_ack_eliciting_packet = Some(now);
-                if conn.path_data(path_id).permit_idle_reset {
-                    conn.reset_idle_timeout(now, space_id.kind(), path_id);
+                if conn.permit_idle_reset {
+                    conn.reset_conn_idle_timeout(now, space_id.kind());
                 }
+                if conn.path_data(path_id).permit_idle_reset {
+                    conn.rearm_path_max_idle_timer(now, space_id.kind(), path_id);
+                }
+                conn.permit_idle_reset = false;
                 conn.path_data_mut(path_id).permit_idle_reset = false;
                 conn.path_data_mut(path_id)
                     .congestion
